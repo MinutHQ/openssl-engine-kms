@@ -1,0 +1,79 @@
+# Builds the engine. On a v* tag, also publishes it as a GitHub release: kms.so for x86-64 and
+# its SHA256.
+name: Release
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The oldest system the engine has to load on: sets the glibc it needs, and has OpenSSL 3
+    container: ubuntu:22.04
+    env:
+      RUST_VERSION: 1.85.0
+    steps:
+      - name: Install packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev openssl
+
+      - name: Install Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          mkdir dist
+          cp target/release/libopenssl_engine_kms.so dist/kms.so
+          cd dist
+          sha256sum kms.so | tee kms.so.sha256
+
+      # Installed as a user would; needs no AWS credentials
+      - name: Check that OpenSSL loads it
+        run: |
+          install -m 644 dist/kms.so /usr/lib/x86_64-linux-gnu/engines-3/kms.so
+          openssl engine -t kms | tee engine.txt
+          grep -q '\[ available \]' engine.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openssl-engine-kms-x86_64
+          if-no-files-found: error
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openssl-engine-kms-x86_64
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/kms.so dist/kms.so.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "OpenSSL 3 engine for x86-64 Linux, glibc 2.35 or newer. Install as kms.so in OpenSSL's engines-3 directory."
